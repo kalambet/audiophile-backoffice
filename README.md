@@ -1,3 +1,5 @@
+<img src="docs/app-icon.png" alt="Music Import’s Dual Records app icon" width="128" height="128">
+
 # Music Import for macOS
 
 Music Import syncs verified track favorites, album favorites, and artist follows between Apple Music and Qobuz on neurolambda.
