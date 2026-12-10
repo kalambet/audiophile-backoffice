@@ -14,6 +14,7 @@ final class ImportModel {
     private(set) var favoritesWriteJournal = FavoritesWriteJournal()
     private(set) var favoritesWritePolicy = FavoritesWritePolicy()
     private(set) var favoritesLastAttempt = UserDefaults.standard.object(forKey: "favoritesLastAttempt") as? Date
+    private var lastFavoritesFailure: FavoritesSyncFailure?
     private(set) var checkingFavorites = false
     private(set) var favoritesAuthorizationFailed = false
     private(set) var appleScope: AccountScope?
@@ -49,6 +50,13 @@ final class ImportModel {
 
     var favoritesRetryUntil: Date? {
         favoritesRetryAt.flatMap { $0 > .now ? $0 : nil }
+    }
+
+    var favoritesFailure: FavoritesSyncFailure? {
+        guard let snapshot = favoritesSnapshot,
+              appleScope == nil || snapshot.apple == appleScope,
+              qobuzScope == nil || snapshot.qobuz == qobuzScope else { return nil }
+        return lastFavoritesFailure
     }
 
     var favoritesHealthProblem: String? {
@@ -109,12 +117,27 @@ final class ImportModel {
             if let snapshot = favoritesSnapshot {
                 favoriteSongsPlaylistID = try store.favoriteSongsPlaylistID(for: snapshot.apple)
                 try loadFavoritesWriteState(snapshot.accountPair)
+                lastFavoritesFailure = try? store.favoritesSyncFailure(snapshot.accountPair)
             }
 
-            appleScope = try? await apple.scope()
-            if let credentials = try QobuzKeychain.read() {
+            let diagnostics = FavoritesSyncDiagnostics()
+            let attemptedAt = Date.now
+            defer {
+                if let pair = favoritesSnapshot?.accountPair {
+                    updateFavoritesFailure(diagnostics, pair: pair, attemptedAt: attemptedAt)
+                }
+            }
+            appleScope = try? await diagnostics.capture(.apple, .authorization) { [apple] in try await apple.scope() }
+            let credentials: QobuzCredentials?
+            do {
+                credentials = try QobuzKeychain.read()
+            } catch {
+                diagnostics.record(error, provider: nil, operation: .local)
+                throw error
+            }
+            if let credentials {
                 let client = QobuzClient(credentials: credentials)
-                let account = try await client.account()
+                let account = try await diagnostics.capture(.qobuz, .authorization) { try await client.account() }
                 qobuzScope = account.scope
                 qobuz = client
             }
@@ -227,13 +250,19 @@ final class ImportModel {
         guard canRecheckReadback, let snapshot = favoritesSnapshot,
               let qobuz, let favoritesRunner else { return }
         work { [self] in
+            let diagnostics = FavoritesSyncDiagnostics()
+            let attemptedAt = Date.now
             do {
                 favoritesWriteJournal = try await favoritesRunner.closePendingReadback(
                     record.id, pair: snapshot.accountPair, apple: apple, qobuz: qobuz,
-                    favoriteSongsPlaylistID: favoriteSongsPlaylistID
+                    favoriteSongsPlaylistID: favoriteSongsPlaylistID, diagnostics: diagnostics
                 )
                 favoritesConnectionIssue = nil
+            } catch is CancellationError {
+                return
             } catch {
+                if diagnostics.issues.isEmpty { diagnostics.record(error, provider: nil, operation: .local) }
+                updateFavoritesFailure(diagnostics, pair: snapshot.accountPair, attemptedAt: attemptedAt)
                 try loadFavoritesWriteState(snapshot.accountPair)
                 reportFavoritesIssue(error)
             }
@@ -261,9 +290,11 @@ final class ImportModel {
         guard canCheckFavorites, let initial = favoritesSnapshot else { return }
         favoritesTimer?.cancel()
         favoritesTimer = nil
-        favoritesLastAttempt = .now
+        let attemptedAt = Date.now
+        favoritesLastAttempt = attemptedAt
         UserDefaults.standard.set(favoritesLastAttempt, forKey: "favoritesLastAttempt")
         work { [self] in
+            let diagnostics = FavoritesSyncDiagnostics()
             checkingFavorites = true
             favoritesConnectionIssue = nil
             favoritesAuthorizationFailed = false
@@ -272,30 +303,36 @@ final class ImportModel {
                 guard let qobuz, let qobuzScope, let store, let favoritesRunner else {
                     throw ImportProblem.unauthorized
                 }
-                let currentApple = try await apple.scope()
+                let currentApple = try await diagnostics.capture(.apple, .authorization) { [apple] in
+                    try await apple.scope()
+                }
                 appleScope = currentApple
-                guard initial.apple == currentApple, initial.qobuz == qobuzScope else {
+                if initial.apple != currentApple || initial.qobuz != qobuzScope {
+                    let provider: Provider = initial.apple != currentApple ? .apple : .qobuz
+                    diagnostics.record(ImportProblem.changed, provider: provider, operation: .authorization)
                     throw ImportProblem.message("Connect the accounts approved for this sync.")
                 }
                 let pair = initial.accountPair
                 let playlistID = favoriteSongsPlaylistID
                 var result = try await FavoritesSyncPreview.scan(initial, apple: apple, qobuz: qobuz,
-                                                                  favoriteSongsPlaylistID: playlistID)
+                    favoriteSongsPlaylistID: playlistID, diagnostics: diagnostics)
                 try saveSnapshot(result, to: store)
                 try loadFavoritesWriteState(pair)
                 let before = favoritesWriteJournal.records.count
                 if run == .apply && !isSyncPaused {
                     favoritesWriteJournal = try await favoritesRunner.scheduled(
-                        current: result, apple: apple, qobuz: qobuz, favoriteSongsPlaylistID: playlistID
+                        current: result, apple: apple, qobuz: qobuz, favoriteSongsPlaylistID: playlistID,
+                        diagnostics: diagnostics
                     )
                 } else {
                     favoritesWriteJournal = try await favoritesRunner.reconcile(
-                        current: result, apple: apple, qobuz: qobuz, favoriteSongsPlaylistID: playlistID
+                        current: result, apple: apple, qobuz: qobuz, favoriteSongsPlaylistID: playlistID,
+                        diagnostics: diagnostics
                     )
                 }
                 if favoritesWriteJournal.records.count > before && favoritesRetryUntil == nil {
                     result = try await FavoritesSyncPreview.scan(result, apple: apple, qobuz: qobuz,
-                                                                 favoriteSongsPlaylistID: playlistID, forceQobuzRead: true)
+                        favoriteSongsPlaylistID: playlistID, forceQobuzRead: true, diagnostics: diagnostics)
                     try saveSnapshot(result, to: store)
                 }
                 favoritesWriteJournal = try await favoritesRunner.confirmPreview(result)
@@ -310,10 +347,18 @@ final class ImportModel {
                     favoritesScheduleEnabled = true
                     UserDefaults.standard.set(true, forKey: "favoritesPreviewEnabled")
                 }
+                let completed = result.checkedAt == result.lastSuccessfulAt && favoritesRetryUntil == nil &&
+                    favoritesWriteJournal.pendingReadbacks.isEmpty
+                updateFavoritesFailure(diagnostics, pair: pair, attemptedAt: attemptedAt,
+                                       completedAt: completed ? .now : nil)
+            } catch is CancellationError {
+                return
             } catch {
                 try Task.checkCancellation()
                 try? loadFavoritesWriteState(initial.accountPair)
                 reportFavoritesIssue(error)
+                if diagnostics.issues.isEmpty { diagnostics.record(error, provider: nil, operation: .local) }
+                updateFavoritesFailure(diagnostics, pair: initial.accountPair, attemptedAt: attemptedAt)
                 Logger(subsystem: "dev.kalambet.apps.musicimports", category: "FavoritesSync")
                     .error("Sync check stopped: \(error.localizedDescription, privacy: .private)")
             }
@@ -323,6 +368,22 @@ final class ImportModel {
     private func saveSnapshot(_ snapshot: FavoritesSyncPreview, to store: ImportStore) throws {
         try store.saveFavoritesSyncPreview(snapshot)
         favoritesSnapshot = snapshot
+    }
+
+    private func updateFavoritesFailure(
+        _ diagnostics: FavoritesSyncDiagnostics, pair: FavoriteAccountPair, attemptedAt: Date, completedAt: Date? = nil
+    ) {
+        do {
+            guard let updated = try diagnostics.updatedFailure(previous: lastFavoritesFailure, attemptedAt: attemptedAt,
+                                                               completedAt: completedAt) else { return }
+            lastFavoritesFailure = updated
+            try store?.saveFavoritesSyncFailure(updated, pair: pair)
+        } catch is CancellationError {
+            return
+        } catch {
+            Logger(subsystem: "dev.kalambet.apps.musicimports", category: "FavoritesSync")
+                .error("Could not save sync diagnostics: \(error.localizedDescription, privacy: .private)")
+        }
     }
 
     private func reportFavoritesIssue(_ error: any Error) {

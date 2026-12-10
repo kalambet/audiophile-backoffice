@@ -83,7 +83,11 @@ struct FavoritesSyncView: View {
             if let attempt = model.favoritesLastAttempt {
                 LabeledContent("Last attempt", value: dateLabel(attempt))
             }
-            if let retry = model.favoritesRetryUntil {
+            if let failure = model.favoritesFailure {
+                FavoritesFailureDetails(failure: failure, retry: failure.retry(
+                    isChecking: model.checkingFavorites, isPaused: model.isSyncPaused, nextCheck: model.favoritesNextCheck
+                ))
+            } else if let retry = model.favoritesRetryUntil {
                 LabeledContent("Retry after", value: dateLabel(retry))
             }
             if let snapshot = model.favoritesSnapshot {
@@ -181,6 +185,42 @@ struct FavoritesSyncView: View {
             Text(record.previewConfirmed == true ? "Confirmed on both services." : record.note)
                 .foregroundStyle(.secondary)
             Text(record.addition.evidence).foregroundStyle(.secondary)
+        }
+        .textSelection(.enabled)
+    }
+
+    private func dateLabel(_ date: Date) -> String {
+        date.formatted(date: .abbreviated, time: .shortened)
+    }
+}
+
+struct FavoritesFailureDetails: View {
+    let failure: FavoritesSyncFailure
+    let retry: FavoritesSyncFailure.Retry
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Last sync failure").font(.headline)
+            LabeledContent("Failed check", value: dateLabel(failure.attemptedAt))
+            ForEach(failure.issues, id: \.self) { issue in
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(issue.title)
+                    Text(issue.message).foregroundStyle(.secondary)
+                }
+                .accessibilityElement(children: .combine)
+            }
+            switch retry {
+            case .scheduled(let date):
+                LabeledContent("Next retry", value: dateLabel(date))
+            case .inProgress:
+                LabeledContent("Retry", value: "Checking now…")
+            case .paused:
+                LabeledContent("Next retry", value: "Resume sync to retry.")
+            case .needsConnection:
+                LabeledContent("Next retry", value: "Connect the account in Accounts.")
+            case .recovered(let date):
+                LabeledContent("Recovered", value: dateLabel(date))
+            }
         }
         .textSelection(.enabled)
     }

@@ -327,3 +327,34 @@ Button(model.isSyncPaused ? "Resume Sync" : "Pause Sync") {
 - [x] Verify a manual sync and a scheduled sync share the same run guard. The installed app disabled Sync Now during an active run and stayed paused across a restart. Fixture tests verified pause between writes, persistence of approved directions, and pending-write recovery without replay.
 - [x] Verify the existing database and all six approved directions survive the upgrade. The old import records are byte-for-byte identical to the backup and startup no longer loads or dispatches their batch. The current snapshot retains the 250 saved-only markers.
 - [x] Install signed build 7 on neurolambda. The 12:17 CET scheduled check completed in menu bar mode. **Sync Now** subsequently copied Sascha Braemer’s “Go Loco” from Qobuz to Apple Music. Destination readback verified it and the 12:24 CET comparison marked it already present on both services with zero proposals.
+
+## Last sync failure in Advanced
+
+Add **Last sync failure** under the existing **Sync → Advanced** disclosure. Show when the check failed, the service and operation that failed, and a concise error for each affected service. Use Apple Music, Qobuz, or a local app error based on where the error occurred. A failed Apple Music token request can show **Apple Music · Authorization** and **HTTP 500** when MusicKit exposes the status. Show a clear token-request error when MusicKit supplies only a generic failure. Local failures show the relevant operation without assigning them to a music service.
+
+Show **Next retry** using the same `favoritesNextCheck` date used to schedule the timer. Show the retry in progress while checking, and explain when sync is paused or needs a connection before it can retry. If provider backoff applies, the next retry date reflects the later of backoff and the normal 30-minute schedule. Leave the schedule, backoff, write eligibility, and readback behavior as they are.
+
+Store just the latest failed check for the current account pair in the existing SQLite state table. A new failure replaces the prior failure and groups duplicate collection errors. A subsequent fully successful check records its recovery time, which replaces the retry label for that historical incident. The record remains visible after recovery, after closing the window, and after app restart. Databases without a diagnostic entry continue to load normally.
+
+```swift
+struct FavoritesSyncFailure: Codable, Sendable {
+    let attemptedAt: Date
+    let issues: [FavoritesSyncIssue]
+    var recoveredAt: Date?
+}
+```
+
+Attach provider and operation context at the calls that perform account validation, favorites reads, matching, writes, or readback. Read both returned provider results for partial collection failures. Use the existing journal for write details and preserve the original error for rate-limit, authorization, and cancellation handling. Capture only safe summaries from recognized errors and select a concise fallback for opaque errors. Include an HTTP or network error code when available. Skip canceled attempts and keep the last incident through a retry that has yet to finish. Recovery requires complete reads and completion of the applicable write and verification stages.
+
+| Path | Planned work |
+| --- | --- |
+| `MusicImport/Import/FavoritesSyncPreview.swift`, `MusicImport/Import/FavoritesSyncRunner.swift` | Attribute returned partial results and thrown sync failures at their service boundary |
+| `MusicImport/Services/AppleMusicClient.swift`, `MusicImport/Services/QobuzClient.swift`, `MusicImport/Import/ImportModels.swift` | Identify token retrieval failures and preserve available HTTP and network codes |
+| `MusicImport/Storage/ImportStore.swift`, `MusicImport/App/ImportModel.swift` | Save and restore the latest failure and recovery per account pair and reuse the scheduler’s retry date |
+| `MusicImport/App/FavoritesSyncView.swift` | Show failure, error, and retry or recovery in the native Advanced disclosure |
+| `MusicImportTests/PilotTests.swift`, `MusicImport/Info.plist` | Exercise diagnostics, preserve scheduler and write behavior using fixtures, and version the signed update |
+
+- [x] Verify Apple Music token failure, Qobuz HTTP and rate-limit errors, partial reads, and destination readback errors report the correct operation and service. The offline render fixture also verified MusicKit’s opaque-error fallback and that diagnostic encoding excludes the original secret-bearing error text.
+- [x] Verify the normal 30-minute retry, later provider backoff, paused and disconnected states, and a successful retry. The Swift fixtures verified cancellation retains the prior diagnostic.
+- [x] Verify the latest failure and recovery survive reopening the database, and diagnostics for one pair are absent when loading another. The store fixture opened an existing snapshot without a diagnostics row and saved the first failure.
+- [x] Deploy signed build 8 on neurolambda, with a verified SQLite backup and the prior signed build available for rollback. The offline SwiftUI fixture showed retry and recovery. The installed app started its scheduled check at 12:49 CET on 9 December 2026 and completed both provider reads at 12:50 CET, with all 11 write records verified and zero pending readbacks.

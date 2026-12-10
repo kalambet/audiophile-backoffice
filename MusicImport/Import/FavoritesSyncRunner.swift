@@ -204,30 +204,34 @@ public actor FavoritesSyncRunner {
 
     public func scheduled(
         current preview: FavoritesSyncPreview, apple: any FavoriteAdditionEndpoint,
-        qobuz: any FavoriteAdditionEndpoint, favoriteSongsPlaylistID: String?
+        qobuz: any FavoriteAdditionEndpoint, favoriteSongsPlaylistID: String?,
+        diagnostics: FavoritesSyncDiagnostics = FavoritesSyncDiagnostics()
     ) async throws -> FavoritesWriteJournal {
         let pair = preview.accountPair
         let policy = try store.favoritesWritePolicy(pair)
         guard policy.mode == .additions else {
-            return try await reconcile(current: preview, apple: apple, qobuz: qobuz, favoriteSongsPlaylistID: favoriteSongsPlaylistID)
+            return try await reconcile(current: preview, apple: apple, qobuz: qobuz,
+                                       favoriteSongsPlaylistID: favoriteSongsPlaylistID, diagnostics: diagnostics)
         }
         let journal = try store.favoritesWriteJournal(pair)
         let items = preview.additions(afterBaseline: true, lanes: policy.lanes.intersection(journal.verifiedLanes), journal: journal)
         return try await perform(Array(items.prefix(Self.cycleLimit)), current: preview, apple: apple, qobuz: qobuz,
-                                 favoriteSongsPlaylistID: favoriteSongsPlaylistID, automatic: true)
+                                 favoriteSongsPlaylistID: favoriteSongsPlaylistID, automatic: true, diagnostics: diagnostics)
     }
 
     public func reconcile(
         current preview: FavoritesSyncPreview, apple: any FavoriteAdditionEndpoint,
-        qobuz: any FavoriteAdditionEndpoint, favoriteSongsPlaylistID: String?
+        qobuz: any FavoriteAdditionEndpoint, favoriteSongsPlaylistID: String?,
+        diagnostics: FavoritesSyncDiagnostics = FavoritesSyncDiagnostics()
     ) async throws -> FavoritesWriteJournal {
         try await perform([], current: preview, apple: apple, qobuz: qobuz,
-                          favoriteSongsPlaylistID: favoriteSongsPlaylistID, automatic: false)
+                          favoriteSongsPlaylistID: favoriteSongsPlaylistID, automatic: false, diagnostics: diagnostics)
     }
 
     public func closePendingReadback(
         _ id: String, pair: FavoriteAccountPair, apple: any FavoriteAdditionEndpoint,
-        qobuz: any FavoriteAdditionEndpoint, favoriteSongsPlaylistID: String?
+        qobuz: any FavoriteAdditionEndpoint, favoriteSongsPlaylistID: String?,
+        diagnostics: FavoritesSyncDiagnostics = FavoritesSyncDiagnostics()
     ) async throws -> FavoritesWriteJournal {
         let lock = try store.acquireFavoritesWriteLock(pair)
         defer { close(lock) }
@@ -239,13 +243,15 @@ public actor FavoritesSyncRunner {
         let record = journal.records[index]
         let isPresent: Bool
         do {
-            try await checkScopes(pair, apple: apple, qobuz: qobuz)
+            try await checkScopes(pair, apple: apple, qobuz: qobuz, diagnostics: diagnostics)
             let destination = record.addition.destination == .apple ? apple : qobuz
-            guard let present = try await destination.favoriteMembership(
-                id: record.addition.targetID, kind: record.addition.lane.kind,
-                favoriteSongsPlaylistID: favoriteSongsPlaylistID
-            ) else { throw ImportProblem.incomplete }
-            try await checkScopes(pair, apple: apple, qobuz: qobuz)
+            let present = try await diagnostics.capture(record.addition.destination, .readback) {
+                guard let present = try await destination.favoriteMembership(
+                    id: record.addition.targetID, kind: record.addition.lane.kind, favoriteSongsPlaylistID: favoriteSongsPlaylistID
+                ) else { throw ImportProblem.incomplete }
+                return present
+            }
+            try await checkScopes(pair, apple: apple, qobuz: qobuz, diagnostics: diagnostics)
             try Task.checkCancellation()
             isPresent = present
         } catch {
@@ -291,7 +297,8 @@ public actor FavoritesSyncRunner {
 
     private func perform(
         _ items: [FavoriteAddition], current preview: FavoritesSyncPreview, apple: any FavoriteAdditionEndpoint,
-        qobuz: any FavoriteAdditionEndpoint, favoriteSongsPlaylistID: String?, automatic: Bool
+        qobuz: any FavoriteAdditionEndpoint, favoriteSongsPlaylistID: String?, automatic: Bool,
+        diagnostics: FavoritesSyncDiagnostics = FavoritesSyncDiagnostics()
     ) async throws -> FavoritesWriteJournal {
         let pair = preview.accountPair
         let lock = try store.acquireFavoritesWriteLock(pair)
@@ -300,16 +307,21 @@ public actor FavoritesSyncRunner {
         if [journal.retryAt, preview.retryAt].compactMap({ $0 }).contains(where: { $0 > .now }) { return journal }
         let pending = journal.pendingReadbacks
         guard !pending.isEmpty || !items.isEmpty else { return journal }
-        try await checkScopes(pair, apple: apple, qobuz: qobuz)
+        try await checkScopes(pair, apple: apple, qobuz: qobuz, diagnostics: diagnostics)
 
         for record in pending {
             let client = record.addition.destination == .apple ? apple : qobuz
             do {
-                if try await client.favoriteMembership(id: record.addition.targetID, kind: record.addition.lane.kind,
-                                                      favoriteSongsPlaylistID: favoriteSongsPlaylistID) == true {
-                    try await checkScopes(pair, apple: apple, qobuz: qobuz)
+                let present = try await diagnostics.capture(record.addition.destination, .readback) {
+                    try await client.favoriteMembership(id: record.addition.targetID, kind: record.addition.lane.kind,
+                                                        favoriteSongsPlaylistID: favoriteSongsPlaylistID)
+                }
+                if present == true {
+                    try await checkScopes(pair, apple: apple, qobuz: qobuz, diagnostics: diagnostics)
                     journal.record(record.addition, .verified, note: "Confirmed in destination readback.", accepted: record.accepted)
                     try store.saveFavoritesWriteJournal(journal, pair: pair)
+                } else {
+                    diagnostics.record(ImportProblem.pending, provider: record.addition.destination, operation: .readback)
                 }
             } catch {
                 try recordFailure(error, journal: &journal, pair: pair)
@@ -333,16 +345,20 @@ public actor FavoritesSyncRunner {
                       let targetCoverage = other.collections[kind], targetCoverage.issue == nil else {
                     throw ImportProblem.message("The approved match or complete favorite coverage is no longer available.")
                 }
-                try await checkScopes(pair, apple: apple, qobuz: qobuz)
-                guard try await source.favoriteMembership(id: item.sourceID, kind: kind,
-                                                          favoriteSongsPlaylistID: favoriteSongsPlaylistID) == true else {
-                    throw ImportProblem.message("The source favorite is no longer verified.")
+                try await checkScopes(pair, apple: apple, qobuz: qobuz, diagnostics: diagnostics)
+                try await diagnostics.capture(item.source, .favorites) {
+                    guard try await source.favoriteMembership(id: item.sourceID, kind: kind,
+                                                              favoriteSongsPlaylistID: favoriteSongsPlaylistID) == true else {
+                        throw ImportProblem.message("The source favorite is no longer verified.")
+                    }
                 }
-                guard let present = try await destination.favoriteMembership(id: item.targetID, kind: kind,
-                                                                             favoriteSongsPlaylistID: favoriteSongsPlaylistID) else {
-                    throw ImportProblem.incomplete
+                let present = try await diagnostics.capture(item.destination, .readback) {
+                    guard let present = try await destination.favoriteMembership(
+                        id: item.targetID, kind: kind, favoriteSongsPlaylistID: favoriteSongsPlaylistID
+                    ) else { throw ImportProblem.incomplete }
+                    return present
                 }
-                try await checkScopes(pair, apple: apple, qobuz: qobuz)
+                try await checkScopes(pair, apple: apple, qobuz: qobuz, diagnostics: diagnostics)
                 if present {
                     journal.record(item, .present, note: "Already in the destination before any write.")
                     try store.saveFavoritesWriteJournal(journal, pair: pair)
@@ -358,21 +374,29 @@ public actor FavoritesSyncRunner {
                 journal.record(item, .awaitingReadback, note: "Approved intent committed before dispatch.")
                 try store.saveFavoritesWriteJournal(journal, pair: pair)
 
-                try await destination.addFavorite(id: item.targetID, kind: kind)
+                try await diagnostics.capture(item.destination, .write) {
+                    try await destination.addFavorite(id: item.targetID, kind: kind)
+                }
                 accepted = true
                 journal.record(item, .awaitingReadback, note: "Provider accepted the request. Verifying membership.", accepted: true)
                 try store.saveFavoritesWriteJournal(journal, pair: pair)
                 for delay in delays {
                     try await Task.sleep(for: delay)
-                    if try await destination.favoriteMembership(id: item.targetID, kind: kind,
-                                                                favoriteSongsPlaylistID: favoriteSongsPlaylistID) == true {
-                        try await checkScopes(pair, apple: apple, qobuz: qobuz)
+                    let present = try await diagnostics.capture(item.destination, .readback) {
+                        try await destination.favoriteMembership(id: item.targetID, kind: kind,
+                                                                favoriteSongsPlaylistID: favoriteSongsPlaylistID)
+                    }
+                    if present == true {
+                        try await checkScopes(pair, apple: apple, qobuz: qobuz, diagnostics: diagnostics)
                         journal.record(item, .verified, note: "Confirmed in destination readback.", accepted: true)
                         try store.saveFavoritesWriteJournal(journal, pair: pair)
                         break
                     }
                 }
-                if journal.records.first(where: { $0.id == item.id })?.status == .awaitingReadback { break }
+                if journal.records.first(where: { $0.id == item.id })?.status == .awaitingReadback {
+                    diagnostics.record(ImportProblem.pending, provider: item.destination, operation: .readback)
+                    break
+                }
             } catch {
                 let dispatched = journal.records.first(where: { $0.id == item.id })?.status == .awaitingReadback
                 journal.record(item, dispatched ? .awaitingReadback : .review, note: error.localizedDescription, accepted: accepted)
@@ -384,9 +408,12 @@ public actor FavoritesSyncRunner {
     }
 
     private func checkScopes(_ pair: FavoriteAccountPair, apple: any FavoriteAdditionEndpoint,
-                             qobuz: any FavoriteAdditionEndpoint) async throws {
-        guard try await apple.scope() == pair.apple, try await qobuz.scope() == pair.qobuz else {
-            throw ImportProblem.changed
+                             qobuz: any FavoriteAdditionEndpoint, diagnostics: FavoritesSyncDiagnostics) async throws {
+        try await diagnostics.capture(.apple, .authorization) {
+            guard try await apple.scope() == pair.apple else { throw ImportProblem.changed }
+        }
+        try await diagnostics.capture(.qobuz, .authorization) {
+            guard try await qobuz.scope() == pair.qobuz else { throw ImportProblem.changed }
         }
     }
 

@@ -1,6 +1,15 @@
 import Foundation
 @preconcurrency import MusicKit
 
+struct AppleMusicTokenFailure: LocalizedError {
+    let cause: any Error
+    var developer = false
+
+    var errorDescription: String? {
+        developer ? "MusicKit couldn’t get a developer token." : "MusicKit couldn’t get a user token."
+    }
+}
+
 public struct ApplePlaylistISRCs: Sendable {
     public var libraryToCatalog: [String: String] = [:]
     public var codes: [String: String] = [:]
@@ -26,14 +35,28 @@ public struct AppleMusicClient: Sendable {
     public func scope() async throws -> AccountScope {
         guard MusicAuthorization.currentStatus == .authorized else { throw ImportProblem.unauthorized }
         let tokens = MusicDataRequest.tokenProvider
-        let developer = try await tokens.developerToken(options: [])
-        let user = try await tokens.userToken(for: developer, options: [])
+        let developer = try await requestToken(developer: true) { try await tokens.developerToken(options: []) }
+        let user = try await requestToken { try await tokens.userToken(for: developer, options: []) }
         let storefront = try await MusicDataRequest.currentCountryCode.lowercased()
         guard !user.isEmpty, storefront.count == 2, storefront.allSatisfy(\.isASCII) else {
             throw ImportProblem.incomplete
         }
         return AccountScope(provider: .apple, account: fingerprint(Data(user.utf8)),
                             storefront: storefront, connection: "MusicKit")
+    }
+
+    private func requestToken(developer: Bool = false, _ request: () async throws -> String) async throws -> String {
+        do {
+            return try await request()
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            try Task.checkCancellation()
+            let cause = (error as? MusicDataRequest.Error).map {
+                ImportProblem.response($0.originalResponse.urlResponse.statusCode)
+            }
+            throw AppleMusicTokenFailure(cause: cause ?? error, developer: developer)
+        }
     }
 
     public func sourcePlaylists() async throws -> [RemotePlaylist] {
@@ -153,6 +176,8 @@ public struct AppleMusicClient: Sendable {
             return response.data
         } catch let error as MusicDataRequest.Error {
             throw responseError(error.originalResponse.urlResponse)
+        } catch let error as MusicTokenRequestError {
+            throw AppleMusicTokenFailure(cause: error, developer: error == .developerTokenRequestFailed)
         }
     }
 
@@ -596,6 +621,7 @@ extension AppleMusicClient: AppleFavoritesReading {
         var result = FavoritesReadout()
         var playlistSongs: [Resource] = []
         var playlistIssue: String?
+        var playlistFailure: FavoritesSyncIssue?
         do {
             let playlists = try await favoritePages("/v1/me/library/playlists", query: ["extend": "inFavorites"])
             let favoriteLists = playlists.filter { record in
@@ -615,7 +641,9 @@ extension AppleMusicClient: AppleFavoritesReading {
         } catch {
             try Task.checkCancellation()
             if case ImportProblem.unauthorized = error { throw error }
-            playlistIssue = error.localizedDescription
+            let failure = FavoritesSyncIssue(provider: .apple, operation: .favorites, error: error)
+            playlistIssue = failure.message
+            playlistFailure = failure
             result.deferred = ["Playlist favorite coverage could not be verified."]
             if case ImportProblem.rateLimited(let interval) = error {
                 result.retryAt = .now.addingTimeInterval(Double(max(30, interval ?? 60)))
@@ -626,7 +654,8 @@ extension AppleMusicClient: AppleFavoritesReading {
             if result.retryAt != nil {
                 let known = kind == .track ? playlistSongs.map { favoriteItem($0, kind: .track) } : []
                 result.collections[kind] = FavoriteCollection(known, observed: known.count,
-                    issue: "Apple Music rate limited the scan. Check again after the wait.")
+                    issue: "Apple Music rate limited the scan. Check again after the wait.",
+                    failure: kind == .track ? playlistFailure : nil)
                 continue
             }
             let component = kind == .track ? "songs" : kind.plural
@@ -642,15 +671,12 @@ extension AppleMusicClient: AppleFavoritesReading {
                 let issue = [unknownFavorites(in: records, kind: kind), kind == .track ? playlistIssue : nil, duplicates]
                     .compactMap { $0 }.joined(separator: " ")
                 result.collections[kind] = FavoriteCollection(known, observed: records.count,
-                                                               issue: issue.isEmpty ? nil : issue)
+                    issue: issue.isEmpty ? nil : issue, failure: kind == .track ? playlistFailure : nil)
             } catch {
                 try Task.checkCancellation()
                 if case ImportProblem.unauthorized = error { throw error }
-                result.record(error, kind: kind)
-                if kind == .track, !playlistSongs.isEmpty {
-                    result.collections[kind] = FavoriteCollection(playlistSongs.map { favoriteItem($0, kind: kind) },
-                        observed: playlistSongs.count, issue: error.localizedDescription)
-                }
+                let known = kind == .track ? playlistSongs.map { favoriteItem($0, kind: kind) } : []
+                result.record(error, kind: kind, provider: .apple, known: known)
             }
         }
         return result
@@ -725,6 +751,8 @@ extension AppleMusicClient: FavoriteAdditionEndpoint {
             }
         } catch let error as MusicDataRequest.Error {
             throw responseError(error.originalResponse.urlResponse)
+        } catch let error as MusicTokenRequestError {
+            throw AppleMusicTokenFailure(cause: error, developer: error == .developerTokenRequestFailed)
         }
     }
 }

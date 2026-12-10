@@ -313,6 +313,132 @@ struct PilotTests {
     #if !SWIFT_PACKAGE
     @Test
     #endif
+    func favoritesDiagnosticsAttributeAuthorizationAndPartialReads() async throws {
+        let apple = AccountScope(provider: .apple, account: "apple", storefront: "de", connection: "fixture")
+        let qobuz = AccountScope(provider: .qobuz, account: "qobuz", storefront: "de", connection: "fixture")
+        let initial = FavoritesSyncPreview(apple: apple, qobuz: qobuz)
+        let authorization = FavoritesSyncDiagnostics()
+        #if SWIFT_PACKAGE
+        let tokenError: any Error = ImportProblem.response(500)
+        #else
+        let tokenError: any Error = AppleMusicTokenFailure(cause: ImportProblem.response(500))
+        #endif
+
+        do {
+            _ = try await FavoritesSyncPreview.scan(initial,
+                apple: FavoritesDiagnosticFixture(account: apple, authorizationError: tokenError),
+                qobuz: FavoritesDiagnosticFixture(account: qobuz), favoriteSongsPlaylistID: nil,
+                diagnostics: authorization)
+            try check(false)
+        } catch {
+            let failure = try required(authorization.issues.first)
+            try check(failure.provider == .apple && failure.operation == .authorization)
+            try check(failure.message.contains("HTTP 500"))
+        }
+
+        let diagnostics = FavoritesSyncDiagnostics()
+        let retry = Date.now.addingTimeInterval(3600)
+        var partial = FavoritesReadout()
+        for kind in MediaKind.allCases {
+            partial.collections[kind] = FavoriteCollection([], observed: 0, issue: "Incomplete fixture")
+        }
+        var limited = partial
+        limited.retryAt = retry
+        let scanned = try await FavoritesSyncPreview.scan(initial,
+            apple: FavoritesDiagnosticFixture(account: apple, readout: partial),
+            qobuz: FavoritesDiagnosticFixture(account: qobuz, readout: limited),
+            favoriteSongsPlaylistID: nil, diagnostics: diagnostics)
+        try check(scanned.lastSuccessfulAt == nil && scanned.retryAt == retry)
+        try check(diagnostics.issues.map(\.provider) == [.apple, .qobuz])
+        try check(diagnostics.issues.allSatisfy { $0.operation == .favorites })
+        try check(diagnostics.issues.last?.message.contains("HTTP 429") == true)
+    }
+
+    #if !SWIFT_PACKAGE
+    @Test
+    #endif
+    func favoritesDiagnosticsReportReadbackWithoutReplayingWrites() async throws {
+        let fixture = try await favoritesPilotFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.folder) }
+        let runner = FavoritesSyncRunner(store: fixture.store, readbackDelays: [.zero])
+        let draft = try required(fixture.preview.pilotDraft(source: .apple, journal: FavoritesWriteJournal()))
+        let interrupted = FavoriteWriteFixture(account: fixture.preview.qobuz, failure: .lostBeforeAdd)
+        let journal = try await runner.apply(draft, selecting: Set(draft.items.map(\.id)), current: fixture.preview,
+                                             apple: fixture.apple, qobuz: interrupted, favoriteSongsPlaylistID: nil)
+        try check(journal.pendingReadbacks.count == 1)
+        let unavailable = FavoriteWriteFixture(account: fixture.preview.qobuz, failure: .outage)
+        let diagnostics = FavoritesSyncDiagnostics()
+        let stillPending = try await runner.reconcile(current: fixture.preview, apple: fixture.apple,
+            qobuz: unavailable, favoriteSongsPlaylistID: nil, diagnostics: diagnostics)
+        let issue = try required(diagnostics.issues.first)
+        try check(issue.provider == .qobuz && issue.operation == .readback && issue.message.contains("503"))
+        try check(stillPending.pendingReadbacks.count == 1)
+        let writes = await unavailable.writes
+        try check(writes.isEmpty)
+    }
+
+    #if !SWIFT_PACKAGE
+    @Test
+    #endif
+    func favoritesDiagnosticsPersistRetryAndRecoveryForTheAccountPair() async throws {
+        let fixture = try await favoritesPilotFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.folder) }
+        let pair = fixture.preview.accountPair
+        let diagnostics = FavoritesSyncDiagnostics()
+        let first = Date(timeIntervalSince1970: 1000)
+        let opaqueError = NSError(domain: "Fixture", code: 9,
+                                  userInfo: [NSLocalizedDescriptionKey: "X-User-Auth-Token=secret-123"])
+        #if SWIFT_PACKAGE
+        let tokenError: any Error = opaqueError
+        #else
+        let tokenError: any Error = AppleMusicTokenFailure(cause: opaqueError)
+        #endif
+        try fixture.store.saveFavoritesSyncPreview(fixture.preview)
+        try check(try fixture.store.favoritesSyncFailure(pair) == nil)
+        try check(try fixture.store.favoritesSyncPreview()?.accountPair == pair)
+        diagnostics.record(tokenError, provider: .apple, operation: .authorization)
+        let failure = try required(diagnostics.updatedFailure(previous: nil, attemptedAt: first, completedAt: nil))
+        let payload = try JSONEncoder().encode(failure)
+        try check(!String(decoding: payload, as: UTF8.self).contains("secret-123"))
+        try fixture.store.saveFavoritesSyncFailure(failure, pair: pair)
+
+        let relaunched = ImportStore(file: fixture.folder.appendingPathComponent("pilot.sqlite"))
+        let saved = try required(relaunched.favoritesSyncFailure(pair))
+        let otherApple = AccountScope(provider: .apple, account: "other", storefront: "de", connection: "fixture")
+        let other = FavoritesSyncPreview(apple: otherApple, qobuz: pair.qobuz).accountPair
+        try check(try relaunched.favoritesSyncFailure(other) == nil)
+        try check(saved.retry(isChecking: false, isPaused: false, nextCheck: nil) == .needsConnection)
+        try check(saved.retry(isChecking: true, isPaused: false, nextCheck: nil) == .inProgress)
+        try check(saved.retry(isChecking: false, isPaused: true, nextCheck: nil) == .paused)
+        let normal = FavoritesPreviewSchedule.next(lastAttempt: first, retryAt: nil, now: first)
+        try check(saved.retry(isChecking: false, isPaused: false, nextCheck: normal) == .scheduled(first.addingTimeInterval(1800)))
+        let backedOff = first.addingTimeInterval(3600)
+        let next = FavoritesPreviewSchedule.next(lastAttempt: first, retryAt: backedOff, now: first)
+        try check(saved.retry(isChecking: false, isPaused: false, nextCheck: next) == .scheduled(backedOff))
+
+        let canceled = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try diagnostics.updatedFailure(previous: saved, attemptedAt: next, completedAt: next)
+        }
+        do {
+            _ = try await canceled.value
+            try check(false)
+        } catch is CancellationError {
+            try check(try relaunched.favoritesSyncFailure(pair)?.recoveredAt == nil)
+        }
+
+        let recovered = try required(FavoritesSyncDiagnostics().updatedFailure(
+            previous: saved, attemptedAt: next, completedAt: next
+        ))
+        try relaunched.saveFavoritesSyncFailure(recovered, pair: pair)
+        let afterRecovery = try required(fixture.store.favoritesSyncFailure(pair))
+        try check(afterRecovery.issues == saved.issues && afterRecovery.attemptedAt == first)
+        try check(afterRecovery.retry(isChecking: false, isPaused: false, nextCheck: nil) == .recovered(next))
+    }
+
+    #if !SWIFT_PACKAGE
+    @Test
+    #endif
     func sameISRCReviewRequiresReleaseEvidence() async throws {
         let reader = ReleaseReviewFixture()
         var group = FullSourceGroup(id: "playlist", name: "Review samples", kind: .playlist)
@@ -796,6 +922,22 @@ private struct FavoritesScopeFixture: AppleFavoritesReading, QobuzFavoritesReadi
     }
 }
 
+private struct FavoritesDiagnosticFixture: AppleFavoritesReading, QobuzFavoritesReading {
+    let account: AccountScope
+    var authorizationError: (any Error)? = nil
+    var readout = FavoritesReadout()
+
+    func scope() async throws -> AccountScope {
+        if let authorizationError { throw authorizationError }
+        return account
+    }
+
+    func explicitFavorites(favoriteSongsPlaylistID: String?) async throws -> FavoritesReadout { readout }
+    func explicitFavorites(previous: FavoritesReadout?) async throws -> FavoritesReadout { readout }
+    func candidates(for media: Media) async throws -> [CatalogItem] { [] }
+    func favoriteCandidates(for media: Media, storefront: String) async throws -> [CatalogItem] { [] }
+}
+
 private actor FavoriteWriteFixture: FavoriteAdditionEndpoint {
     enum Failure { case none, lostBeforeAdd, lostAfterAdd, unknown, rateLimit, expired, outage }
     let account: AccountScope
@@ -868,7 +1010,10 @@ struct FixturePilot {
         try await suite.favoritesRunnerHoldsRemovedAndUnknownFavoritesAndSkipsExisting()
         try await suite.favoritesRunnerRequiresPilotAndFreshPreviewBeforeUsingScheduledWrites()
         try suite.legacyFavoriteSongsReferenceIsAccountScoped()
-        print("Fixture checks: 18 passed. No live accounts were used.")
+        try await suite.favoritesDiagnosticsAttributeAuthorizationAndPartialReads()
+        try await suite.favoritesDiagnosticsReportReadbackWithoutReplayingWrites()
+        try await suite.favoritesDiagnosticsPersistRetryAndRecoveryForTheAccountPair()
+        print("Fixture checks: 21 passed. No live accounts were used.")
     }
 }
 #endif

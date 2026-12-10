@@ -100,6 +100,7 @@ public enum ImportProblem: LocalizedError, Sendable {
     case unauthorized
     case response(Int)
     case rateLimited(Int?)
+    case connection(Int?)
     case incomplete
     case changed
     case pending
@@ -112,6 +113,7 @@ public enum ImportProblem: LocalizedError, Sendable {
         case .rateLimited(let seconds):
             seconds.map { "The service limited requests. Wait at least \($0) seconds before checking again." }
                 ?? "The service limited requests. Wait before checking again."
+        case .connection: "Could not reach the service. Check the connection and verify any pending write."
         case .incomplete: "The service did not return a complete result."
         case .changed: "The account or destination changed. Review a new preview before applying."
         case .pending: "The write has not been verified. Check the destination before retrying."

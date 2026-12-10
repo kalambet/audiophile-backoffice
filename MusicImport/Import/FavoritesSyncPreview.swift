@@ -1,4 +1,117 @@
 import Foundation
+import Synchronization
+
+public struct FavoritesSyncIssue: Codable, Hashable, Sendable {
+    public enum Operation: String, Codable, Sendable {
+        case authorization = "Authorization"
+        case favorites = "Read favorites"
+        case matching = "Match catalog items"
+        case write = "Add favorite"
+        case readback = "Verify favorite"
+        case local = "Sync state"
+    }
+
+    public let provider: Provider?
+    public let operation: Operation
+    public let message: String
+
+    public var title: String {
+        "\(provider?.label ?? "Music Import") · \(operation.rawValue)"
+    }
+
+    init(provider: Provider?, operation: Operation, error: any Error) {
+        self.provider = provider
+        let tokenFailure = error as? AppleMusicTokenFailure
+        self.operation = tokenFailure == nil ? operation : .authorization
+        let cause = tokenFailure?.cause ?? error
+        switch cause {
+        case ImportProblem.unauthorized: message = "Reconnect this account in Accounts."
+        case ImportProblem.rateLimited: message = "HTTP 429. The service asked sync to wait."
+        case ImportProblem.response(let status):
+            message = tokenFailure?.errorDescription.map { "\($0) HTTP \(status)." }
+                ?? "The service returned HTTP \(status)."
+        case ImportProblem.changed: message = "The account or favorite changed during the check."
+        case ImportProblem.incomplete: message = "The check returned incomplete data."
+        case ImportProblem.pending: message = "The destination hasn’t confirmed this favorite yet."
+        case ImportProblem.connection(let code):
+            message = code.map { "Network error (\($0))." } ?? "Couldn’t reach the service."
+        case let error as URLError: message = "Network error (\(error.code.rawValue))."
+        default: message = tokenFailure?.errorDescription ?? "The operation couldn’t complete."
+        }
+    }
+}
+
+public struct FavoritesSyncFailure: Codable, Sendable {
+    public enum Retry: Equatable, Sendable {
+        case recovered(Date), inProgress, paused, needsConnection, scheduled(Date)
+    }
+
+    public let attemptedAt: Date
+    public let issues: [FavoritesSyncIssue]
+    public internal(set) var recoveredAt: Date?
+
+    public func retry(isChecking: Bool, isPaused: Bool, nextCheck: Date?) -> Retry {
+        if let recoveredAt { return .recovered(recoveredAt) }
+        if isChecking { return .inProgress }
+        if isPaused { return .paused }
+        if let nextCheck { return .scheduled(nextCheck) }
+        return .needsConnection
+    }
+}
+
+public final class FavoritesSyncDiagnostics: Sendable {
+    private let recorded = Mutex(Set<FavoritesSyncIssue>())
+
+    public init() {}
+
+    public var issues: [FavoritesSyncIssue] {
+        recorded.withLock { $0.sorted { ($0.title, $0.message) < ($1.title, $1.message) } }
+    }
+
+    public func updatedFailure(
+        previous: FavoritesSyncFailure?, attemptedAt: Date, completedAt: Date?
+    ) throws -> FavoritesSyncFailure? {
+        try Task.checkCancellation()
+        let issues = issues
+        if !issues.isEmpty {
+            return FavoritesSyncFailure(attemptedAt: attemptedAt, issues: issues, recoveredAt: nil)
+        }
+        guard let completedAt, var previous, previous.recoveredAt == nil else { return nil }
+        previous.recoveredAt = completedAt
+        return previous
+    }
+
+    public func record(_ error: any Error, provider: Provider?, operation: FavoritesSyncIssue.Operation) {
+        guard !Task.isCancelled, !(error is CancellationError) else { return }
+        insert(FavoritesSyncIssue(provider: provider, operation: operation, error: error))
+    }
+
+    public func capture<T: Sendable>(
+        _ provider: Provider?, _ operation: FavoritesSyncIssue.Operation, _ work: @Sendable () async throws -> T
+    ) async rethrows -> T {
+        do {
+            return try await work()
+        } catch {
+            record(error, provider: provider, operation: operation)
+            throw error
+        }
+    }
+
+    func recordCoverage(_ read: FavoritesReadout, provider: Provider) {
+        for kind in MediaKind.allCases {
+            if let issue = read.collections[kind]?.failure {
+                insert(issue)
+            } else if read.collections[kind] == nil || read.collections[kind]?.issue != nil {
+                record(read.retryAt == nil ? ImportProblem.incomplete : ImportProblem.rateLimited(nil),
+                       provider: provider, operation: .favorites)
+            }
+        }
+    }
+
+    private func insert(_ issue: FavoritesSyncIssue) {
+        recorded.withLock { _ = $0.insert(issue) }
+    }
+}
 
 public struct FavoriteItem: Codable, Hashable, Sendable {
     public let id: String
@@ -20,11 +133,17 @@ public struct FavoriteCollection: Codable, Sendable {
     public let items: [String: FavoriteItem]
     public let observed: Int
     public let issue: String?
+    let failure: FavoritesSyncIssue?
 
     public init(_ favorites: [FavoriteItem], observed: Int, issue: String? = nil) {
+        self.init(favorites, observed: observed, issue: issue, failure: nil)
+    }
+
+    init(_ favorites: [FavoriteItem], observed: Int, issue: String?, failure: FavoritesSyncIssue?) {
         items = Dictionary(favorites.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
         self.observed = observed
         self.issue = issue
+        self.failure = failure
     }
 }
 
@@ -45,8 +164,9 @@ public struct FavoritesReadout: Codable, Sendable {
         }
     }
 
-    mutating func record(_ error: any Error, kind: MediaKind) {
-        collections[kind] = FavoriteCollection([], observed: 0, issue: error.localizedDescription)
+    mutating func record(_ error: any Error, kind: MediaKind, provider: Provider, known: [FavoriteItem] = []) {
+        let failure = FavoritesSyncIssue(provider: provider, operation: .favorites, error: error)
+        collections[kind] = FavoriteCollection(known, observed: known.count, issue: failure.message, failure: failure)
         if case ImportProblem.rateLimited(let interval) = error {
             retryAt = .now.addingTimeInterval(Double(max(30, interval ?? 60)))
         }
@@ -262,13 +382,29 @@ public struct FavoritesSyncPreview: Codable, Sendable {
 
     public static func scan(
         _ initial: Self, apple: any AppleFavoritesReading, qobuz: any QobuzFavoritesReading,
-        favoriteSongsPlaylistID: String?, forceQobuzRead: Bool = false
+        favoriteSongsPlaylistID: String?, forceQobuzRead: Bool = false,
+        diagnostics: FavoritesSyncDiagnostics = FavoritesSyncDiagnostics()
     ) async throws -> Self {
-        guard try await apple.scope() == initial.apple, try await qobuz.scope() == initial.qobuz else {
-            throw ImportProblem.changed
+        func checkScopes() async throws {
+            try await diagnostics.capture(.apple, .authorization) {
+                guard try await apple.scope() == initial.apple else { throw ImportProblem.changed }
+            }
+            try await diagnostics.capture(.qobuz, .authorization) {
+                guard try await qobuz.scope() == initial.qobuz else { throw ImportProblem.changed }
+            }
         }
-        async let appleRead = apple.explicitFavorites(favoriteSongsPlaylistID: favoriteSongsPlaylistID)
-        async let qobuzRead = qobuz.explicitFavorites(previous: forceQobuzRead || initial.checkedAt == nil ? nil : initial.qobuzRead)
+        try await checkScopes()
+        async let appleRead = diagnostics.capture(.apple, .favorites) {
+            let read = try await apple.explicitFavorites(favoriteSongsPlaylistID: favoriteSongsPlaylistID)
+            diagnostics.recordCoverage(read, provider: .apple)
+            return read
+        }
+        async let qobuzRead = diagnostics.capture(.qobuz, .favorites) {
+            let previous = forceQobuzRead || initial.checkedAt == nil ? nil : initial.qobuzRead
+            let read = try await qobuz.explicitFavorites(previous: previous)
+            diagnostics.recordCoverage(read, provider: .qobuz)
+            return read
+        }
         let (newApple, newQobuz) = try await (appleRead, qobuzRead)
         var result = initial
         result.observe(apple: newApple, qobuz: newQobuz, at: .now)
@@ -281,9 +417,11 @@ public struct FavoritesSyncPreview: Codable, Sendable {
             guard source.collections[row.kind]?.issue == nil, target.collections[row.kind]?.issue == nil,
                   let media = row.item.media else { continue }
             do {
-                let found = switch row.source {
-                case .apple: try await qobuz.candidates(for: media)
-                case .qobuz: try await apple.favoriteCandidates(for: media, storefront: initial.apple.storefront)
+                let found = try await diagnostics.capture(row.destination, .matching) {
+                    switch row.source {
+                    case .apple: try await qobuz.candidates(for: media)
+                    case .qobuz: try await apple.favoriteCandidates(for: media, storefront: initial.apple.storefront)
+                    }
                 }
                 let strong = found.filter { candidate in
                     if row.kind == .artist {
@@ -311,9 +449,7 @@ public struct FavoritesSyncPreview: Codable, Sendable {
         }
         let rows = Dictionary(uniqueKeysWithValues: result.changes.map { ($0.id, $0) })
         result.classifyAll(rows)
-        guard try await apple.scope() == initial.apple, try await qobuz.scope() == initial.qobuz else {
-            throw ImportProblem.changed
-        }
+        try await checkScopes()
         return result
     }
 

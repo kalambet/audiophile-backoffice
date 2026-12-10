@@ -351,7 +351,7 @@ struct QobuzAPI: Sendable {
             (data, response) = try await Self.session.data(for: request)
         } catch {
             try Task.checkCancellation()
-            throw ImportProblem.message("Could not reach Qobuz. Check the connection and verify any pending write.")
+            throw ImportProblem.connection((error as? URLError)?.code.rawValue)
         }
         guard let response = response as? HTTPURLResponse else { throw ImportProblem.incomplete }
         let status = response.statusCode
@@ -457,7 +457,7 @@ extension QobuzClient: QobuzFavoritesReading {
             } catch {
                 try Task.checkCancellation()
                 if case ImportProblem.unauthorized = error { throw error }
-                result.record(error, kind: kind)
+                result.record(error, kind: kind, provider: .qobuz)
             }
         }
         if full && result.complete { result.fullReadAt = now }

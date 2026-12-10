@@ -44,6 +44,14 @@ public struct ImportStore: Sendable {
         try put(preview, key: "apple-qobuz.favorites-sync-preview.v1")
     }
 
+    public func favoritesSyncFailure(_ pair: FavoriteAccountPair) throws -> FavoritesSyncFailure? {
+        try get(FavoritesSyncFailure.self, key: "favorites-failure.v1.\(pair.storageID)")
+    }
+
+    public func saveFavoritesSyncFailure(_ failure: FavoritesSyncFailure, pair: FavoriteAccountPair) throws {
+        try put(failure, key: "favorites-failure.v1.\(pair.storageID)")
+    }
+
     public func favoritesWriteJournal(_ pair: FavoriteAccountPair) throws -> FavoritesWriteJournal {
         try get(FavoritesWriteJournal.self, key: "favorites-journal.v1.\(pair.storageID)") ?? FavoritesWriteJournal()
     }
